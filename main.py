@@ -15,6 +15,14 @@ meets (see RULES.txt: every case meets at least one of four bounds):
   * n <= 30 and neither DP is cheap -> meet in the middle
   * anything else (should not occur)-> Pareto-frontier DP (always exact)
 
+Two speed-ups over v1, both exactness-preserving (verified against
+brute force / an independent Pareto reference):
+  * before a DP, items sharing a weight are reduced to the W//w
+    highest-valued ones (a feasible set holds at most W//w of them);
+  * meet in the middle prunes the Pareto frontier after every item
+    instead of enumerating all 2**(n/2) subsets, and combines the
+    halves with one two-pointer pass.
+
 Only the Python standard library is used.  No item is ever dropped
 except items heavier than W (never usable) and items of value 0
 (taking one never helps: weight >= 1, value 0).  Note that "dominated"
@@ -25,7 +33,6 @@ wrong.  The DPs below are therefore run over every usable item.
 
 import os
 import sys
-from bisect import bisect_right
 from operator import itemgetter
 
 INF = 1 << 62
@@ -34,10 +41,10 @@ INF = 1 << 62
 def dp_weight(items, W):
     """Best value for each capacity 0..W. items: list of (w, v).
     List comprehensions beat map/max and explicit loops here on the
-    large-W cases (measured); for tiny W the explicit loop wins by
+    large-W cases (measured); for W <= 512 the explicit loop wins by
     avoiding a slice copy per item, so it is used there."""
     dp = [0] * (W + 1)
-    if W <= 128:
+    if W <= 512:
         for wi, vi in items:
             for cap in range(W, wi - 1, -1):
                 nv = dp[cap - wi] + vi
@@ -71,20 +78,41 @@ def dp_value(items, W, tot_v):
     return 0
 
 
-def _pareto(items, W):
-    """All (weight, value) pairs of a half that no other pair beats,
-    sorted by weight with strictly increasing value."""
-    pairs = [(0, 0)]
-    for wi, vi in items:
-        pairs += [(w + wi, v + vi) for w, v in pairs if w + wi <= W]
+def _prune(pairs):
+    """Sort by weight; keep, per weight, only the largest value, and
+    only pairs whose value strictly beats every lighter pair. The
+    result is the Pareto frontier: weights ascending, values strictly
+    increasing."""
     pairs.sort()
     out = []
     best = -1
-    for w, v in pairs:
+    i = 0
+    n = len(pairs)
+    while i < n:
+        w = pairs[i][0]
+        v = pairs[i][1]
+        i += 1
+        while i < n and pairs[i][0] == w:
+            if pairs[i][1] > v:
+                v = pairs[i][1]
+            i += 1
         if v > best:
             out.append((w, v))
             best = v
     return out
+
+
+def _pareto(items, W):
+    """All (weight, value) pairs of a set that no other pair beats,
+    sorted by weight with strictly increasing value. Pruned after
+    every item: the frontier after each item is identical to pruning
+    once at the end, but the list stays frontier-sized throughout
+    instead of growing to 2**len(items)."""
+    pairs = [(0, 0)]
+    for wi, vi in items:
+        pairs += [(w + wi, v + vi) for w, v in pairs if w + wi <= W]
+        pairs = _prune(pairs)
+    return pairs
 
 
 def meet_in_middle(items, W):
@@ -92,15 +120,48 @@ def meet_in_middle(items, W):
     half = len(items) // 2
     left = _pareto(items[:half], W)
     right = _pareto(items[half:], W)
-    rw = [w for w, _ in right]
+    # Both frontiers are weight-ascending; as the left weight grows the
+    # remaining capacity only shrinks, so the best right index only
+    # moves down: one linear two-pointer pass instead of a binary
+    # search per left pair.
     best = 0
+    j = len(right) - 1
     for w, v in left:
-        j = bisect_right(rw, W - w) - 1
+        rem = W - w
+        while j >= 0 and right[j][0] > rem:
+            j -= 1
         if j >= 0:
             tot = v + right[j][1]
             if tot > best:
                 best = tot
     return best
+
+
+def _reduce_by_weight(items, W):
+    """Drop items that can never be in an optimal set: for each weight
+    w, a feasible set holds at most W//w items of that weight, so only
+    the W//w highest-valued ones can ever be used (exchange argument:
+    swap any t items of weight w for the t highest-valued ones, same
+    weight, value not smaller). Preserves the exact optimum. Weight-0
+    items (excluded by the rules) pass through unchanged."""
+    groups = {}
+    for w, v in items:
+        if w == 0:
+            continue
+        g = groups.get(w)
+        if g is None:
+            groups[w] = [v]
+        else:
+            g.append(v)
+    out = [(0, v) for w, v in items if w == 0]
+    for w, vs in groups.items():
+        k = W // w
+        if k >= len(vs):
+            out.extend((w, v) for v in vs)
+        else:
+            vs.sort(reverse=True)
+            out.extend((w, v) for v in vs[:k])
+    return out
 
 
 def frontier_dp(items, W):
@@ -135,6 +196,13 @@ def solve_case(items, W):
     tot_v = sum(map(getv, items))
     if n == 1:
         return items[0][1]
+    # Drop provably useless items (same weight, dominated values) when
+    # there are enough items for the grouping to pay for itself; the
+    # optimum is unchanged, but n and tot_v shrink for method choice.
+    if n >= 200:
+        items = _reduce_by_weight(items, W)
+        n = len(items)
+        tot_v = sum(map(getv, items))
     cost_w = n * (W + 1)
     cost_v = n * (tot_v + 1)
     # The rules guarantee n*W <= 2,000,000 or n*tot_v <= 2,000,000
